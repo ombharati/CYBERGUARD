@@ -28,8 +28,12 @@ REPORT_SYSTEM_PROMPT = (
 
 
 def clean_report_text(raw_text: str) -> str:
-    """Strip markdown code blocks, headers, bold/italics, and emojis from report text."""
+    """Strip thinking blocks, markdown code blocks, headers, bold/italics, and emojis from report text."""
     text = raw_text.strip()
+    # Strip complete <think>...</think> reasoning blocks, and truncate unclosed <think> blocks
+    text = re.sub(r"<think>[\s\S]*?</think>", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"<think>[\s\S]*$", "", text, flags=re.IGNORECASE).strip()
+
     if text.startswith("```"):
         lines = text.splitlines()
         if lines and lines[0].startswith("```"):

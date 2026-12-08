@@ -44,7 +44,7 @@ CYBERGUARD follows a layered architecture where each subsystem has a defined res
 ┌─────────────────────────────────────────────────────────────┐
 │                     INTELLIGENCE LAYER                       │
 │                                                             │
-│  Laya Adapter │ Qwen Adapter │ Threat Intel │ DNS Analysis   │
+│ Decision Model │ Natural Language Model │ Threat Intel │ DNS │
 └────────────────────────────┬────────────────────────────────┘
                              │
                              │ Normalized Signals
@@ -76,8 +76,8 @@ CYBERGUARD follows a layered architecture where each subsystem has a defined res
 
 ### Two-Phase Report Generation
 
-1. **Phase 1 (Synchronous)**: Upon scan completion, a deterministic **template-based report** is generated instantly from findings, signals, and metadata. This is stored as the initial `report_text` and the scan is marked `completed`.
-2. **Phase 2 (Asynchronous)**: A background task (`_background_generate_report`) calls Qwen to produce a **plain-English narrative report** (~400–600 words). When ready, it replaces the template in the database. The frontend polls `GET /api/scans/{id}/report` to transparently upgrade the displayed report.
+1. **Phase 1 (Synchronous)**: Upon scan completion, a deterministic **template-based report** is generated instantly from findings, signals, and metadata. This is stored as the initial `report_text` (`report_generated_by = "template"`) and the scan is marked `completed`.
+2. **Phase 2 (Asynchronous)**: A background task (`_background_generate_report`) invokes the active `NarrativeModel` (natural language model `LFM2.5-8B-A1B`) to produce a **plain-English narrative report**. When ready, it updates `report_text` and sets `report_generated_by = "lfm"` in the database. The frontend polls `GET /api/v1/scans/{id}` to transparently upgrade the displayed report.
 
 ---
 
@@ -89,12 +89,12 @@ CYBERGUARD follows a layered architecture where each subsystem has a defined res
 | **API** | Validate requests, expose endpoints, return structured responses |
 | **Services** | Coordinate the analysis workflow |
 | **Detection** | Generate deterministic findings from input |
-| **Intelligence** | Provide AI, DNS, reputation, and external signals |
+| **Intelligence** | Provide decision-based classification, natural language reasoning, DNS, reputation, and external signals |
 | **Risk Engine** | Normalize and combine signals into the final risk assessment |
 | **Reporting** | Convert analysis results into a consistent report |
 | **Database** | Persist scans and findings |
 
-Each layer should depend on defined interfaces rather than implementation details of another layer.
+Each layer should depend on defined interfaces (`DecisionModel`, `NarrativeModel`) rather than implementation details of another layer.
 
 ---
 
@@ -186,25 +186,27 @@ URL rules
 Email heuristics
 Content indicators
 Domain analysis
+Identity & log analyzers
 Finding generation
 ```
 
-A detector should return structured findings rather than directly modifying the final risk score.
+A detector returns structured findings rather than directly modifying the final risk score.
 
 ### Intelligence Adapters
 
-External systems are isolated behind adapters.
+External and local AI systems are isolated behind protocol interfaces (`DecisionModel` and `NarrativeModel`) and resolved via factory functions (`get_decision_model`, `get_narrative_model`).
 
 ```text
-                Internal Interface
+                Internal Interfaces
+        (DecisionModel / NarrativeModel)
                        │
-        ┌──────────────┼──────────────┐
-        ▼              ▼              ▼
-   Laya Adapter   Qwen Adapter   VirusTotal
-   (CPU)           (GPU/Ollama)      Adapter       urlscan
+      ┌────────────────┼────────────────┬──────────────┐
+      ▼                ▼                ▼              ▼
+Decision Model   Natural Language   VirusTotal     urlscan
+ (d3-edge CPU)   Model (LFM2.5 GPU)  Adapter       Adapter
 ```
 
-The rest of CYBERGUARD should not depend directly on external SDKs.
+The rest of CYBERGUARD does not depend directly on specific model implementations or external SDKs.
 
 ---
 
@@ -242,18 +244,18 @@ The Risk Engine is the central decision boundary.
 Its responsibilities are limited to:
 
 1. Normalize heterogeneous signals using a strict sum-of-weights model (e.g. `raw_sum = sum(finding.weight)`).
-2. Apply safety floors based on the highest severity finding (e.g. Critical finding guarantees score ≥ 90).
-3. Produce the final composite score (capped at 100).
-4. Map the score to a normalized classification (Safe, Low, Medium, High, Critical).
+2. Apply safety floors based on the highest severity finding (e.g. Critical finding guarantees score ≥ 81).
+3. Produce the final composite score (capped at 98).
+4. Map the score to a normalized classification (`Safe`, `Low`, `Medium`, `High`, `Critical`).
 5. Generate evidence math mapping to preserve the exact arithmetic used to reach the result.
 
-It should not perform HTTP requests, database operations, or model inference.
+It does not perform HTTP requests, database operations, or model inference.
 
 ---
 
 ## 6. Data Model
 
-The initial persistence model contains two core entities:
+The core persistence model contains `scans`, `scan_findings`, and `idempotency_keys`:
 
 ```text
 ┌──────────────────────┐
@@ -261,11 +263,14 @@ The initial persistence model contains two core entities:
 ├──────────────────────┤
 │ id                   │
 │ input_type           │
-│ input_data           │
+│ target               │
+│ raw_input            │
 │ risk_score           │
 │ classification       │
 │ summary              │
 │ explanation          │
+│ report_text          │
+│ report_generated_by  │
 │ status               │
 │ created_at           │
 └──────────┬───────────┘
@@ -280,17 +285,20 @@ The initial persistence model contains two core entities:
 │ severity             │
 │ title                │
 │ description          │
+│ category             │
+│ signal_type          │
+│ weight               │
+│ evidence             │
+│ source               │
 │ created_at           │
 └──────────────────────┘
 ```
-
-The schema is intentionally limited until the core scan lifecycle is stable.
 
 ---
 
 ## 7. Dependency Direction
 
-Dependencies should flow toward internal application abstractions.
+Dependencies flow toward internal application abstractions.
 
 ```text
 Frontend
@@ -303,9 +311,10 @@ Services
    │
    ├──────────────► Detection
    │
-   ├──────────────► Intelligence Interfaces
+   ├──────────────► Intelligence Interfaces (DecisionModel / NarrativeModel)
    │                         │
-   │                         ├── Laya
+   │                         ├── Decision-Based Model (d3-edge)
+   │                         ├── Natural Language Model (LFM2.5-8B-A1B)
    │                         ├── VirusTotal
    │                         └── urlscan
    │
@@ -314,9 +323,7 @@ Services
    └──────────────► Persistence
 ```
 
-External implementations remain at the boundary.
-
-This prevents vendor-specific models, response formats, and failures from propagating through the application.
+External implementations remain at the boundary, preventing model-specific formats and failures from propagating through the application.
 
 ---
 
@@ -329,7 +336,8 @@ Optional dependencies must not become mandatory failure points.
                      │
           ┌──────────┼──────────┐
           ▼          ▼          ▼
-        Rules       Laya     Threat Intel
+        Rules    Decision     Threat Intel /
+                  Model       Natural Language Model
           │          │          │
           │          X          X
           │       unavailable  timeout
@@ -343,7 +351,7 @@ Optional dependencies must not become mandatory failure points.
                Valid Report
 ```
 
-Local deterministic analysis should remain capable of producing a result when optional intelligence providers are unavailable.
+Local deterministic analysis remains capable of producing a valid score and template report when optional intelligence providers or AI models are unavailable.
 
 ---
 

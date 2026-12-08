@@ -54,13 +54,13 @@ if venv_site_packages and str(venv_site_packages[0]) not in sys.path:
 from detection.url.detector import analyze_url, URLAnalysisResult
 from app.backend.services.risk_engine import RiskEngine
 
-# Optional Laya AI Adapter import
+# Optional DecisionModel Adapter import
 try:
-    from app.backend.services.ai.laya_adapter import LayaAdapter
-    LAYA_IMPORT_AVAILABLE = True
+    from app.backend.services.ai.factory import get_decision_model
+    DECISION_IMPORT_AVAILABLE = True
 except Exception:
-    LayaAdapter = None  # type: ignore
-    LAYA_IMPORT_AVAILABLE = False
+    get_decision_model = None  # type: ignore
+    DECISION_IMPORT_AVAILABLE = False
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("evaluate_accuracy")
@@ -259,32 +259,32 @@ def evaluate_dataset(
     phishing_urls: List[str],
     legit_urls: List[str],
     threshold: int = 45,
-    use_laya: bool = True,
+    use_ai: bool = True,
     verbose: bool = False,
 ) -> List[Dict[str, Any]]:
     """
-    Run all URLs through CYBERGUARD's URL Analyzer and Laya (if available),
+    Run all URLs through CYBERGUARD's URL Analyzer and DecisionModel (if available),
     scoring them via RiskEngine and comparing verdicts to ground-truth labels.
     """
-    laya_adapter = None
-    laya_available = False
+    decision_adapter = None
+    decision_available = False
 
-    if use_laya and LAYA_IMPORT_AVAILABLE:
+    if use_ai and DECISION_IMPORT_AVAILABLE:
         try:
-            laya_adapter = LayaAdapter()
-            laya_available = laya_adapter.initialize()
-            if laya_available:
-                print("✓ Laya AI Decision Engine (CPU System 1) initialized successfully.")
+            decision_adapter = get_decision_model()
+            decision_available = decision_adapter.initialize() if hasattr(decision_adapter, "initialize") else decision_adapter.is_available()
+            if decision_available:
+                print("✓ DecisionModel (CPU System 1) initialized successfully.")
             else:
-                print("ℹ Laya AI unavailable; running in deterministic heuristics mode.")
+                print("ℹ DecisionModel unavailable; running in deterministic heuristics mode.")
         except Exception as exc:
-            print(f"ℹ Laya initialization warning: {exc}. Using deterministic heuristics.")
-            laya_adapter = None
-            laya_available = False
-    elif not use_laya:
-        print("ℹ Laya AI disabled by user flag (--no-laya).")
+            print(f"ℹ DecisionModel initialization warning: {exc}. Using deterministic heuristics.")
+            decision_adapter = None
+            decision_available = False
+    elif not use_ai:
+        print("ℹ DecisionModel disabled by user flag (--no-ai / --no-laya).")
     else:
-        print("ℹ Laya AI package not installed; running in deterministic heuristics mode.")
+        print("ℹ DecisionModel adapter not available; running in deterministic heuristics mode.")
 
     dataset = [("phishing", u) for u in phishing_urls] + [("legitimate", u) for u in legit_urls]
     results: List[Dict[str, Any]] = []
@@ -297,24 +297,24 @@ def evaluate_dataset(
             # 1. Deterministic URL analysis
             det_result = analyze_url(url)
 
-            # 2. Laya inference (if available)
-            laya_res = {}
-            if laya_available and laya_adapter:
+            # 2. DecisionModel inference (if available)
+            decision_res = {}
+            if decision_available and decision_adapter:
                 try:
-                    laya_res = laya_adapter.analyze_url(det_result.normalized_url or url)
+                    decision_res = decision_adapter.analyze_url(det_result.normalized_url or url)
                 except Exception as exc:
-                    logger.debug("Laya error on %s: %s", url, exc)
-                    laya_res = {"signals": {}, "findings": []}
+                    logger.debug("DecisionModel error on %s: %s", url, exc)
+                    decision_res = {"signals": {}, "findings": []}
 
             # 3. Risk calculation
             assessment = RiskEngine.calculate_risk(
                 input_type="URL",
                 target=det_result.normalized_url or url,
                 detector_signals=det_result.signals,
-                laya_signals=laya_res.get("signals", {}),
+                laya_signals=decision_res.get("signals", {}),
                 qwen_signals={},
                 external_intel_signals={},
-                all_findings=det_result.findings + laya_res.get("findings", []),
+                all_findings=det_result.findings + decision_res.get("findings", []),
             )
 
             score = assessment.score
@@ -444,10 +444,12 @@ def main():
         help="Risk score threshold to classify as phishing (default: 45)",
     )
     parser.add_argument(
+        "--no-ai",
         "--no-laya",
+        dest="no_ai",
         action="store_true",
         default=False,
-        help="Disable Laya neural engine, forcing pure deterministic analysis",
+        help="Disable System 1 DecisionModel, forcing pure deterministic analysis",
     )
     parser.add_argument(
         "-v",
@@ -494,7 +496,7 @@ def main():
         phishing_urls=phish_urls,
         legit_urls=legit_urls,
         threshold=args.threshold,
-        use_laya=not args.no_laya,
+        use_ai=not args.no_ai,
         verbose=args.verbose,
     )
 

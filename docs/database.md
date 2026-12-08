@@ -13,12 +13,17 @@ CYBERGUARD uses **PostgreSQL 16** as its primary persistence engine. The schema 
 │ id (PK, VARCHAR)                │◄───┐
 │ input_type (VARCHAR)            │    │
 │ target (TEXT)                   │    │ 1-to-Many
-│ status (VARCHAR)                │    │ (CASCADE DELETE)
+│ raw_input (JSON)                │    │ (CASCADE DELETE)
+│ status (VARCHAR)                │    │
 │ risk_score (INTEGER)            │    │
 │ classification (VARCHAR)        │    │
 │ summary (TEXT)                  │    │
 │ explanation (TEXT)              │    │
 │ signals (JSON)                  │    │
+│ report_text (TEXT)              │    │
+│ report_generated_by (VARCHAR)   │    │
+│ recommended_actions (JSON)      │    │
+│ idempotency_key (VARCHAR)       │    │
 │ error_message (TEXT)            │    │
 │ retries (INTEGER)               │    │
 │ created_at (TIMESTAMPTZ)        │    │
@@ -34,6 +39,11 @@ CYBERGUARD uses **PostgreSQL 16** as its primary persistence engine. The schema 
 │ title (VARCHAR)                 │
 │ description (TEXT)              │
 │ category (VARCHAR)              │
+│ signal_type (VARCHAR)           │
+│ weight (INTEGER)                │
+│ evidence (TEXT)                 │
+│ source (VARCHAR)                │
+│ recommended_actions (JSON)      │
 │ created_at (TIMESTAMPTZ)        │
 └─────────────────────────────────┘
 ```
@@ -47,15 +57,20 @@ Stores the overall scan execution metadata, user input target, aggregated risk m
 
 | Column | Type | Constraints | Description |
 | :--- | :--- | :--- | :--- |
-| `id` | `VARCHAR(32)` | `PRIMARY KEY` | Custom identifier formatted as `CG-<8-hex-chars>` (e.g. `CG-B85CBFEB`). |
-| `input_type` | `VARCHAR(16)` | `NOT NULL` | Analysis category: `URL`, `EMAIL`, or `CONTENT`. Indexed for filtering. |
+| `id` | `VARCHAR(36)` | `PRIMARY KEY` | Custom identifier formatted as `CG-<8-hex-chars>` (e.g. `CG-B85CBFEB`). |
+| `input_type` | `VARCHAR(20)` | `NOT NULL` | Analysis category: `url`, `email`, `content`, `logs`, `identity`, or `headers`. Indexed for filtering. |
 | `target` | `TEXT` | `NOT NULL` | Sanitized submitted URL, email subject/sender, or content excerpt. |
-| `status` | `VARCHAR(16)` | `NOT NULL`, `DEFAULT 'queued'` | Scan lifecycle state: `queued`, `processing`, `completed`, `failed`. |
-| `risk_score` | `INTEGER` | `NOT NULL`, `DEFAULT 0` | Final aggregated score between `0` and `100`. |
-| `classification` | `VARCHAR(16)` | `NOT NULL`, `DEFAULT 'Safe'` | Risk label: `Safe` (0–44), `Suspicious` (45–74), `High Risk` (75–100). |
+| `raw_input` | `JSON` | `NOT NULL` | Raw submitted payload. |
+| `status` | `VARCHAR(20)` | `NOT NULL`, `DEFAULT 'queued'` | Scan lifecycle state: `queued`, `processing`, `completed`, `failed`. |
+| `risk_score` | `INTEGER` | `NULLABLE` | Final aggregated score between `0` and `100`. |
+| `classification` | `VARCHAR(20)` | `NULLABLE` | Risk tier (`Safe`, `Low`, `Medium`, `High`, `Critical`). |
 | `summary` | `TEXT` | `NULLABLE` | Concise sentence describing key warning signs or benign baseline. |
 | `explanation` | `TEXT` | `NULLABLE` | Detailed narrative analysis explaining the risk verdict to end users. |
-| `signals` | `JSON` | `NULLABLE` | Structured array of radar telemetry (e.g. `[{"name": "Pattern analysis", "value": 70}]`). |
+| `signals` | `JSON` | `NULLABLE` | Structured array of signal counts (e.g. `[{"name": "Deterministic Rules Triggered", "value": 2}]`). |
+| `report_text` | `TEXT` | `NULLABLE` | Plain-text 6-section security report (instant template or natural language model narrative). |
+| `report_generated_by` | `VARCHAR(20)` | `NULLABLE` | Report generator tag: `"template"` or `"lfm"` (`"qwen"` supported for legacy rows). |
+| `recommended_actions` | `JSON` | `NULLABLE` | Prioritized response actions mapped from findings and rules. |
+| `idempotency_key` | `VARCHAR(64)` | `UNIQUE`, `NULLABLE` | Optional deduplication key for `POST /api/v1/scans`. |
 | `error_message` | `TEXT` | `NULLABLE` | Stack trace or exception message if the scan status is `failed`. |
 | `retries` | `INTEGER` | `NOT NULL`, `DEFAULT 0` | Number of worker execution attempts before marking permanently failed. |
 | `created_at` | `TIMESTAMPTZ` | `NOT NULL` | Timestamp scan was submitted (UTC). Indexed for history ordering. |
@@ -64,16 +79,21 @@ Stores the overall scan execution metadata, user input target, aggregated risk m
 ---
 
 ### 2.2 `scan_findings`
-Stores granular, individual threat findings produced by deterministic detectors, Laya, or Qwen.
+Stores granular, individual threat findings produced by deterministic detectors, the decision-based model, or the natural language model.
 
 | Column | Type | Constraints | Description |
 | :--- | :--- | :--- | :--- |
 | `id` | `INTEGER` | `PRIMARY KEY`, Auto-increment | Unique finding ID. |
-| `scan_id` | `VARCHAR(32)` | `FK -> scans(id)`, `ON DELETE CASCADE` | Associated parent scan identifier. |
-| `severity` | `VARCHAR(16)` | `NOT NULL` | Severity tier: `low`, `medium`, or `high`. |
+| `scan_id` | `VARCHAR(36)` | `FK -> scans(id)`, `ON DELETE CASCADE` | Associated parent scan identifier. |
+| `severity` | `VARCHAR(10)` | `NOT NULL` | Severity tier: `low`, `medium`, `high`, or `critical`. |
 | `title` | `VARCHAR(255)` | `NOT NULL` | Short title of the indicator (e.g. "SSRF / Private Network Target"). |
 | `description` | `TEXT` | `NOT NULL` | Human-readable explanation and captured evidence for the finding. |
-| `category` | `VARCHAR(64)` | `NOT NULL` | Source engine tag: `deterministic_url`, `email_heuristics`, `laya_ai`, `qwen_ai`. |
+| `category` | `VARCHAR(50)` | `NULLABLE` | Source engine tag: `deterministic_url`, `email_heuristics`, `d3_edge_ai`, `lfm_ai`, `threat_intel`, `log_anomaly`. |
+| `signal_type` | `VARCHAR(50)` | `NULLABLE` | Normalized signal identifier for recommendation mapping. |
+| `weight` | `INTEGER` | `NULLABLE` | Exact score contribution assigned by the Risk Engine. |
+| `evidence` | `TEXT` | `NULLABLE` | Supporting literal substring or target value. |
+| `source` | `VARCHAR(50)` | `NULLABLE` | Source group (`deterministic`, `ai`, `external`). |
+| `recommended_actions` | `JSON` | `NULLABLE` | Finding-specific mitigation actions. |
 | `created_at` | `TIMESTAMPTZ` | `NOT NULL` | Timestamp finding was recorded (UTC). |
 
 ---
@@ -124,5 +144,5 @@ alembic revision --autogenerate -m "add_new_column_to_scans"
 
 The SQLAlchemy engine is configured in `app/backend/core/database.py` with safe defaults:
 - **Pool Type**: `QueuePool` with pool size `5` and `max_overflow=10` to avoid exhausting connection limits on developer hardware.
-- **Connection Pre-Ping (`pool_pre_ping=True`)**: Emits `SELECT 1` before checking out connections from the pool to automatically recycle connections dropped during Docker restarts.
+- **Connection Pre-Ping (`pool_pre_ping=True`)**: Emits `SELECT 1` before checking out connections from the pool to automatically recycle connections dropped during container restarts.
 - **Timezone**: All timestamps are persisted as timezone-aware UTC (`DateTime(timezone=True)`).

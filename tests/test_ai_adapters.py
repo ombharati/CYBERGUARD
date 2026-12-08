@@ -590,3 +590,28 @@ def test_lfm_gguf_path_resolution_and_missing_warning(tmp_path, monkeypatch, cap
     assert settings.resolve_hf_hub_cache() == missing_hf / "hub"
 
 
+@pytest.mark.asyncio
+async def test_lfm_strips_think_tags_and_rejects_unclosed_think():
+    adapter = LFMAdapter()
+    unclosed_think = (
+        "<think>\n1. What was analyzed\n2. Verdict\n6. Recommendation\n"
+        "Still thinking about how to write this report within the word limit..."
+    )
+    with patch.object(
+        LFMAdapter,
+        "analyze_content",
+        new_callable=AsyncMock,
+        return_value={"available": True, "report_text": unclosed_think, "generated_by": "lfm"},
+    ):
+        res = await adapter.generate_narrative_report(
+            input_type="URL",
+            target="https://paypa1-verify-login.xyz/auth",
+            risk_score=98,
+            classification="Critical",
+            findings=[Finding(severity="high", title="Lookalike", description="Spoofed PayPal")],
+            providers_used=["Deterministic URL Heuristics Detector"],
+        )
+    assert res["generated_by"] == "template"
+    assert "<think>" not in res["report_text"]
+
+

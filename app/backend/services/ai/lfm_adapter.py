@@ -102,7 +102,8 @@ def _repair_json_structure(candidate: str) -> str:
 
 def _safe_parse_lfm_json(raw: str) -> Dict[str, Any]:
     """Parse JSON output with fallback repair for truncated or markdown-wrapped responses."""
-    text = raw.strip()
+    text = re.sub(r"<think>[\s\S]*?</think>", "", raw, flags=re.IGNORECASE).strip()
+    text = re.sub(r"<think>[\s\S]*$", "", text, flags=re.IGNORECASE).strip()
     if "```" in text:
         text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
         text = re.sub(r"\s*```$", "", text)

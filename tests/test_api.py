@@ -37,11 +37,21 @@ client = TestClient(app)
 
 
 def test_health_endpoint():
-    response = client.get("/health")
-    assert response.status_code == 200
-    data = response.json()
-    assert data["status"] == "ok"
-    assert "version" in data
+    with patch("app.backend.main.check_db_connection", return_value=True), \
+         patch("app.backend.main.is_redis_available", return_value=True):
+        response = client.get("/health")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "ok"
+        assert data["database"] is True
+        assert data["redis"] is True
+        assert "version" in data
+
+    with patch("app.backend.main.check_db_connection", return_value=False), \
+         patch("app.backend.main.is_redis_available", return_value=False):
+        degraded_res = client.get("/health")
+        assert degraded_res.status_code == 200
+        assert degraded_res.json()["status"] == "degraded"
 
 
 def test_validation_errors_on_create_scan():

@@ -44,10 +44,22 @@ if ! is_inside_cyberguard_box; then
     fi
 
     echo "→ Entering Distrobox container '${BOX_NAME}'..."
-    exec distrobox enter "${BOX_NAME}" -- bash -lc 'cd "'"$PROJECT_DIR"'" && ./scripts/stop_server.sh "$@"' _ "$@"
+    ENTER_TTY_FLAG=""
+    if [ ! -t 0 ] || [ ! -t 1 ]; then
+        ENTER_TTY_FLAG="--no-tty"
+    fi
+    exec distrobox enter ${ENTER_TTY_FLAG} "${BOX_NAME}" -- bash -lc 'cd "'"$PROJECT_DIR"'" && ./scripts/stop_server.sh "$@"' _ "$@"
 fi
 
 cd "$PROJECT_DIR"
+
+if command -v distrobox-host-exec >/dev/null 2>&1 && ! grep -qs "^${USER}:" /etc/subuid 2>/dev/null; then
+    SHIM_DIR="/tmp/cyberguard-podman-bin"
+    mkdir -p "$SHIM_DIR"
+    printf '#!/usr/bin/env bash\nexec distrobox-host-exec /usr/bin/podman "$@"\n' > "$SHIM_DIR/podman"
+    chmod +x "$SHIM_DIR/podman"
+    export PATH="$SHIM_DIR:$PATH"
+fi
 
 if command -v podman >/dev/null 2>&1; then
     CONTAINER_RT="podman"
@@ -82,15 +94,23 @@ fi
 pkill -f "cloudflared" 2>/dev/null || true
 echo "  ✓ Tunnel stopped."
 
-# 4. Optional: Stop PostgreSQL, Redis & Ollama containers if --all is passed
+# 4. Optional: Stop PostgreSQL, Redis & Ollama if --all is passed
 if [ "${1:-}" = "--all" ] || [ "${1:-}" = "-a" ]; then
-    echo "[4/4] Stopping PostgreSQL, Redis, and Ollama containers (${CONTAINER_RT:-none})..."
+    echo "[4/4] Stopping PostgreSQL, Redis, and Ollama (${CONTAINER_RT:-none})..."
     if [ -n "$CONTAINER_RT" ]; then
         "$CONTAINER_RT" stop cyberguard-postgres cyberguard-redis cyberguard-ollama 2>/dev/null || true
     fi
-    echo "  ✓ Database, cache, and model containers stopped."
+    if [ -f "/tmp/cyberguard-ollama.started" ]; then
+        if command -v distrobox-host-exec >/dev/null 2>&1; then
+            distrobox-host-exec pkill -f "ollama serve" 2>/dev/null || true
+        else
+            pkill -f "ollama serve" 2>/dev/null || true
+        fi
+        rm -f "/tmp/cyberguard-ollama.started"
+    fi
+    echo "  ✓ Database, cache, and model services stopped."
 else
-    echo "[4/4] Preserving PostgreSQL, Redis & Ollama containers for fast restart."
+    echo "[4/4] Preserving PostgreSQL, Redis & Ollama for fast restart."
     echo "      (Pass --all to stop them as well: ./scripts/stop_server.sh --all)"
 fi
 

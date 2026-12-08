@@ -7,26 +7,27 @@ This guide covers setting up your local environment, code conventions, test exec
 ## 1. Environment Setup
 
 ### Prerequisites
-- Linux / macOS (Fedora, Ubuntu, or Debian recommended)
-- Python 3.11+ (Python 3.14 supported)
-- Docker & Docker Compose
-- [Ollama](https://ollama.com/) with model `qwen3:8b` (`ollama pull qwen3:8b`)
+- Linux (Bluefin / Fedora Atomic via Distrobox, Ubuntu, or Debian) or macOS
+- Distrobox + Podman (for immutable hosts like Bluefin)
+- `uv` with pinned Python 3.11 (automatically provisioned inside `cyberguard-dev` via `infrastructure/distrobox/post-create.sh`)
+- Local weights for the decision-based model (`./d3-edge-weights`) and natural language model (`LFM2.5-8B-A1B` GGUF under `~/.cache/huggingface/hub/`)
 
-### Initial Workspace Setup
+### Initial Workspace Setup (Distrobox)
 ```bash
 # Clone the repository
 git clone https://github.com/ombharati/CYBERGUARD.git
 cd CYBERGUARD
 
-# Create and activate virtual environment
-python3 -m venv .venv
+# Create and enter the reproducible Fedora Distrobox environment
+distrobox-assemble create --file infrastructure/distrobox/distrobox.ini
+distrobox enter cyberguard-dev
+
+# Create and activate virtual environment using pinned Python 3.11
+uv venv --python 3.11 .venv
 source .venv/bin/activate
 
 # Install application and testing dependencies
-pip install -r requirements.txt pytest pytest-asyncio
-
-# Configure environment variables
-cp .env.example .env
+uv pip install -r requirements.txt pytest pytest-asyncio
 ```
 
 ---
@@ -45,10 +46,11 @@ CYBERGUARD/
 │       ├── models/               # SQLAlchemy 2.0 models (Scan, ScanFinding)
 │       ├── schemas/              # Pydantic validation models
 │       └── services/
-│           ├── ai/               # Laya (CPU) and Qwen (Ollama GPU) adapters
+│           ├── ai/               # DecisionModel (d3-edge), NarrativeModel (LFM2.5), factory & reporting
 │           ├── external_intel.py # Non-blocking VirusTotal / urlscan adapters
 │           ├── orchestrator.py   # Pipeline coordinator
 │           ├── queue.py          # Redis job queue client
+│           ├── recommendation.py # Action mapping from response_rules.json
 │           ├── risk_engine.py    # Pure mathematical risk calculation (0-100)
 │           ├── scan_service.py   # Service layer coordinating DB and workers
 │           └── worker.py         # Asynchronous background job consumer
@@ -56,10 +58,15 @@ CYBERGUARD/
 │   └── migrations/               # Alembic version migrations
 ├── detection/
 │   ├── url/                      # URL feature extraction & SSRF checks
-│   └── email/                    # RFC 822 parser & threat heuristics
+│   ├── email/                    # RFC 822 parser & threat heuristics
+│   ├── identity/                 # Email header & spoofing detector
+│   ├── logs/                     # Auth & syslog anomaly detector
+│   └── rules/                    # Response recommendation rules
 ├── infrastructure/
-│   └── compose/                  # Docker Compose manifests
-├── scripts/                      # Startup scripts (start_server.sh)
+│   ├── compose/                  # Podman/Docker Compose base + GPU/CPU overrides
+│   ├── distrobox/                # Reproducible Distrobox container definition
+│   └── ollama/                   # Modelfile template for LFM2.5-8B-A1B GGUF
+├── scripts/                      # Distrobox-aware startup/stop scripts
 └── tests/                        # Automated unit and integration test suite
 ```
 
@@ -67,41 +74,39 @@ CYBERGUARD/
 
 ## 3. Testing Strategy
 
-CYBERGUARD maintains an automated 90+ test suite designed to run quickly without mandatory network or GPU access during CI:
+CYBERGUARD maintains a 100+ unit test suite designed to run quickly without mandatory network or GPU access during CI:
 
-### Running Fast Deterministic Unit Tests (~4 seconds)
-These tests mock AI models and verify URL parsing, SSRF subnets, email heuristics, risk scoring math, and API route validation:
+### Running Fast Deterministic Unit Tests (~2 seconds)
+These tests mock AI models and verify URL parsing, SSRF subnets, email/identity/log heuristics, risk scoring math, adapters, and API route validation:
 ```bash
-pytest -v \
-  tests/test_url_detector.py \
-  tests/test_email_detection.py \
-  tests/test_risk_engine.py \
-  tests/test_api.py \
-  tests/test_ai_adapters.py \
-  tests/test_worker_and_queue.py \
-  tests/test_large_inputs.py
+.venv/bin/pytest -v tests/ --ignore=tests/test_live_integration.py
 ```
 
-### Running Live Model Integration Tests (~30 seconds)
-Requires running PostgreSQL, Redis, and host Ollama (`qwen3:8b`):
+### Running Live Model Integration Tests
+Requires running PostgreSQL and Redis:
 ```bash
-pytest -v tests/test_live_integration.py
+.venv/bin/pytest -v tests/test_live_integration.py
 ```
 
 ### Mocking AI Models in Tests
-The AI adapters support constructor dependency injection:
+The `DecisionModel` and `NarrativeModel` adapters support constructor dependency injection and `unittest.mock.patch`:
 ```python
-from unittest.mock import AsyncMock
-from app.backend.services.ai.laya_adapter import LayaAdapter
-from app.backend.services.ai.qwen_adapter import QwenAdapter
+from unittest.mock import AsyncMock, MagicMock
+from app.backend.services.ai.d3_edge_adapter import D3EdgeAdapter
+from app.backend.services.ai.lfm_adapter import LFMAdapter
 
-# Mock Laya without loading ModernBERT
-mock_laya = LayaAdapter(available=True)
-mock_laya.analyze_url = lambda url: {"available": True, "signals": {"laya_phishing_probability": 0.05}, "findings": []}
+# Mock decision-based model without loading local weights
+mock_model = MagicMock()
+mock_model.system_one.return_value = {
+    "answers": {"phishing_intent": {"type": "noul", "noul": 0.05}}
+}
+mock_decision = D3EdgeAdapter(model=mock_model, available=True)
 
-# Mock Qwen without Ollama running
-mock_qwen = QwenAdapter()
-mock_qwen.analyze_content = AsyncMock(return_value={"available": True, "signals": {}, "findings": []})
+# Mock natural language model without Ollama/llama.cpp running
+mock_narrative = LFMAdapter()
+mock_narrative.analyze_content = AsyncMock(
+    return_value={"available": True, "signals": {}, "findings": []}
+)
 ```
 
 ---
@@ -116,7 +121,7 @@ mock_qwen.analyze_content = AsyncMock(return_value={"available": True, "signals"
 3. **Commit Messages**: Follow Conventional Commits format:
    - `feat(api): add export endpoint`
    - `fix(queue): resolve socket timeout`
-   - `perf(ai): cache singleton encoder`
+   - `perf(ai): cache singleton model`
    - `docs(readme): update setup steps`
-4. **Non-Blocking Reports**: Never re-introduce synchronous sequential Qwen calls in the scan pipeline. The latency budget is ~20s. Narrative reports are generated asynchronously via `_background_generate_report` and polled by the frontend.
-5. **GPU Serialization**: All Ollama calls must be serialized through `_gpu_lock` to prevent VRAM OOM on the 6 GB RTX 3050.
+4. **Non-Blocking Reports**: Never re-introduce synchronous sequential natural language model calls in the scan pipeline. Narrative reports are generated asynchronously via `_background_generate_report` and polled by the frontend.
+5. **GPU Serialization**: All natural language model inference calls must be serialized through `_gpu_lock` to prevent VRAM contention on 6 GB GPUs.

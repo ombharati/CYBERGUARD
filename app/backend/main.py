@@ -101,7 +101,7 @@ async def health_check():
     decision_ok = decision_model.is_available()
 
     return HealthResponse(
-        status="ok" if db_ok or True else "degraded",  # App remains operational
+        status="ok" if (db_ok and redis_ok) else "degraded",
         database=db_ok,
         redis=redis_ok,
         ollama=ollama_ok,
