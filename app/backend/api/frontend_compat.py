@@ -107,7 +107,7 @@ def get_scan_report_compat(
     report_content = scan.report_text
     if not report_content:
         if scan.status == "completed":
-            from app.backend.services.ai.qwen_adapter import build_deterministic_report
+            from app.backend.services.ai.reporting import build_deterministic_report
             report_content = build_deterministic_report(
                 input_type=scan.input_type,
                 target=scan.target,

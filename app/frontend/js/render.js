@@ -492,7 +492,10 @@ function renderReportCard(scan) {
 
   const modelBadge = $("#report-model-badge");
   if (modelBadge) {
-    if (scan.report_generated_by === "qwen") {
+    if (scan.report_generated_by === "lfm") {
+      modelBadge.textContent = "AI Narrative (LFM2.5 System 2 GPU)";
+      modelBadge.className = "report-badge ai-badge";
+    } else if (scan.report_generated_by === "qwen") {
       modelBadge.textContent = "AI Narrative (Qwen System 2 GPU)";
       modelBadge.className = "report-badge ai-badge";
     } else {

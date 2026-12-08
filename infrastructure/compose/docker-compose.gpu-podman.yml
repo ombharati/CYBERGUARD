@@ -1,0 +1,7 @@
+# Podman CDI GPU override (default inside Bluefin Distrobox)
+services:
+  ollama:
+    devices:
+      - nvidia.com/gpu=all
+    security_opt:
+      - label=disable

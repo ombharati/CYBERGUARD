@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    image: docker.io/library/postgres:16-alpine
     container_name: cyberguard-postgres
     restart: unless-stopped
     environment:
@@ -18,7 +18,7 @@ services:
       retries: 5
 
   redis:
-    image: redis:7-alpine
+    image: docker.io/library/redis:7-alpine
     container_name: cyberguard-redis
     restart: unless-stopped
     ports:
@@ -31,6 +31,16 @@ services:
       timeout: 3s
       retries: 5
 
+  ollama:
+    image: docker.io/ollama/ollama:latest
+    container_name: cyberguard-ollama
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+      - ${HF_HUB_CACHE:-~/.cache/huggingface/hub}:/root/.cache/huggingface/hub:ro
+
   api:
     build:
       context: ../../
@@ -42,9 +52,13 @@ services:
     environment:
       - DATABASE_URL=postgresql+psycopg://cyberguard:cyberguard@postgres:5432/cyberguard
       - REDIS_URL=redis://redis:6379/0
-      - OLLAMA_BASE_URL=http://host.docker.internal:11434
-      - OLLAMA_MODEL=qwen3:8b
-      - LAYA_DEVICE=cpu
+      - DECISION_MODEL=${DECISION_MODEL:-d3-edge}
+      - D3_EDGE_DEVICE=${D3_EDGE_DEVICE:-cpu}
+      - NARRATIVE_MODEL=${NARRATIVE_MODEL:-lfm}
+      - LFM_BACKEND=${LFM_BACKEND:-ollama}
+      - LFM_BASE_URL=${LFM_BASE_URL:-http://ollama:11434}
+      - LFM_MODEL=${LFM_MODEL:-lfm2.5:8b-a1b}
+      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://ollama:11434}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
@@ -63,9 +77,13 @@ services:
     environment:
       - DATABASE_URL=postgresql+psycopg://cyberguard:cyberguard@postgres:5432/cyberguard
       - REDIS_URL=redis://redis:6379/0
-      - OLLAMA_BASE_URL=http://host.docker.internal:11434
-      - OLLAMA_MODEL=qwen3:8b
-      - LAYA_DEVICE=cpu
+      - DECISION_MODEL=${DECISION_MODEL:-d3-edge}
+      - D3_EDGE_DEVICE=${D3_EDGE_DEVICE:-cpu}
+      - NARRATIVE_MODEL=${NARRATIVE_MODEL:-lfm}
+      - LFM_BACKEND=${LFM_BACKEND:-ollama}
+      - LFM_BASE_URL=${LFM_BASE_URL:-http://ollama:11434}
+      - LFM_MODEL=${LFM_MODEL:-lfm2.5:8b-a1b}
+      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://ollama:11434}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
@@ -77,3 +95,4 @@ services:
 volumes:
   postgres_data:
   redis_data:
+  ollama_data:

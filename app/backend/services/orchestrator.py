@@ -1,7 +1,7 @@
 """CYBERGUARD Scan Orchestration Service.
 
 Coordinates:
-Input Validation → Deterministic Detection → Laya (URL System 1) → Qwen (Semantic System 2)
+Input Validation → Deterministic Detection → Decision Model (URL System 1) → Narrative/Reasoning Model (System 2)
 → Optional Threat Intel → Risk Engine → Database Persistence.
 """
 import asyncio
@@ -12,12 +12,23 @@ from app.backend.models.scan import Scan, ScanFinding
 from detection.url.detector import analyze_url, Finding
 from detection.email.parser import parse_email, extract_urls_from_text
 from detection.email.heuristics import analyze_email_heuristics
-from app.backend.services.ai.laya_adapter import LayaAdapter
-from app.backend.services.ai.qwen_adapter import QwenAdapter, build_deterministic_report
+from app.backend.services.ai.base import DecisionModel, NarrativeModel
+from app.backend.services.ai.factory import get_decision_model, get_narrative_model
+from app.backend.services.ai.reporting import build_deterministic_report
 from app.backend.services.external_intel import ExternalThreatIntelAdapter
 from app.backend.services.risk_engine import RiskEngine
 
 logger = logging.getLogger(__name__)
+
+
+def _merge_decision_signals(target_signals: Dict[str, Any], new_signals: Dict[str, Any]) -> None:
+    """Safely merge numeric and scalar signals across multiple extracted URLs."""
+    for k, v in new_signals.items():
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            prev = target_signals.get(k, 0)
+            target_signals[k] = max(prev, v) if isinstance(prev, (int, float)) else v
+        elif k not in target_signals:
+            target_signals[k] = v
 
 
 class ScanOrchestrator:
@@ -25,12 +36,12 @@ class ScanOrchestrator:
 
     def __init__(
         self,
-        laya_adapter: Optional[LayaAdapter] = None,
-        qwen_adapter: Optional[QwenAdapter] = None,
+        decision_model: Optional[DecisionModel] = None,
+        narrative_model: Optional[NarrativeModel] = None,
         threat_intel_adapter: Optional[ExternalThreatIntelAdapter] = None,
     ):
-        self.laya = laya_adapter or LayaAdapter()
-        self.qwen = qwen_adapter or QwenAdapter()
+        self.decision_model = decision_model or get_decision_model()
+        self.narrative_model = narrative_model or get_narrative_model()
         self.threat_intel = threat_intel_adapter or ExternalThreatIntelAdapter()
 
     async def execute_scan(self, db: Session, scan_id: str) -> Scan:
@@ -169,17 +180,17 @@ class ScanOrchestrator:
         findings: List[Finding],
         meta: Dict[str, Any],
     ) -> None:
-        """Asynchronously upgrades the scan report with Qwen's plain-English narrative without blocking scan finalization."""
+        """Asynchronously upgrades the scan report with a plain-English narrative without blocking scan finalization."""
         try:
-            report_res = await self.qwen.generate_narrative_report(
+            report_res = await self.narrative_model.generate_narrative_report(
                 input_type=input_type,
                 target=target,
                 risk_score=risk_score,
                 classification=classification,
                 findings=findings,
                 detector_signals=meta.get("detector_signals", {}),
-                laya_signals=meta.get("laya_signals", {}),
-                qwen_signals=meta.get("qwen_signals", {}),
+                decision_signals=meta.get("decision_signals", {}),
+                reasoner_signals=meta.get("reasoner_signals", {}),
                 providers_used=meta.get("providers_used", []),
                 providers_not_used=meta.get("providers_not_used", []),
             )
@@ -198,24 +209,24 @@ class ScanOrchestrator:
             logger.warning("[orchestrator_narrative_error] Background narrative report generation for scan %s failed: %s", scan_id, exc)
 
     async def _analyze_url_pipeline(self, raw_url: str):
-        """Pipeline for standalone URL analysis (Heuristics → Laya → Qwen → Intel → Risk Engine)."""
+        """Pipeline for standalone URL analysis (Heuristics → System 1 Decision → System 2 Reasoner → Intel → Risk Engine)."""
         all_findings: List[Finding] = []
 
         # 1. Deterministic URL Analysis
         det_result = analyze_url(raw_url)
         all_findings.extend(det_result.findings)
 
-        # 2. Laya Neural Decision (URL only, CPU System 1)
-        laya_res = self.laya.analyze_url(det_result.normalized_url or raw_url)
-        all_findings.extend(laya_res.get("findings", []))
+        # 2. System 1 Neural Decision (URL only, CPU)
+        decision_res = self.decision_model.analyze_url(det_result.normalized_url or raw_url)
+        all_findings.extend(decision_res.get("findings", []))
 
-        # 3. Qwen Deep Semantic Analysis (GPU System 2)
-        qwen_res = await self.qwen.analyze_url(
+        # 3. System 2 Deep Semantic Analysis (GPU)
+        reasoner_res = await self.narrative_model.analyze_url(
             det_result.normalized_url or raw_url,
             deterministic_signals=det_result.signals,
-            laya_signals=laya_res.get("signals", {}),
+            decision_signals=decision_res.get("signals", {}),
         )
-        all_findings.extend(qwen_res.get("findings", []))
+        all_findings.extend(reasoner_res.get("findings", []))
 
         # 4. Optional External Threat Intel
         intel_res = await self.threat_intel.query_url_intel(det_result.normalized_url or raw_url)
@@ -225,17 +236,17 @@ class ScanOrchestrator:
         providers_used = ["Deterministic URL Heuristics Detector"]
         providers_not_used = []
 
-        if laya_res.get("available"):
-            providers_used.append("Laya Neural Decision Engine (CPU ModernBERT)")
+        if decision_res.get("available"):
+            providers_used.append("Neural Decision Engine (CPU System 1)")
         else:
-            providers_not_used.append("Laya Neural Decision Engine (unavailable)")
+            providers_not_used.append("Neural Decision Engine (unavailable)")
 
-        if qwen_res.get("provider_status") == "qwen_invalid":
-            providers_not_used.append("Qwen Semantic Threat Reasoner (invalid/hallucinated)")
-        elif qwen_res.get("available"):
-            providers_used.append("Qwen Semantic Threat Reasoner (GPU Ollama)")
+        if reasoner_res.get("provider_status") in ("lfm_invalid", "invalid"):
+            providers_not_used.append("Semantic Threat Reasoner (invalid/hallucinated)")
+        elif reasoner_res.get("available"):
+            providers_used.append("Semantic Threat Reasoner (GPU System 2)")
         else:
-            providers_not_used.append("Qwen Semantic Threat Reasoner (unavailable)")
+            providers_not_used.append("Semantic Threat Reasoner (unavailable)")
 
         if intel_res.get("enabled") and intel_res.get("providers_queried"):
             providers_used.extend(intel_res.get("providers_queried"))
@@ -245,31 +256,31 @@ class ScanOrchestrator:
 
         meta = {
             "detector_signals": det_result.signals,
-            "laya_signals": laya_res.get("signals", {}),
-            "qwen_signals": qwen_res.get("signals", {}),
+            "decision_signals": decision_res.get("signals", {}),
+            "reasoner_signals": reasoner_res.get("signals", {}),
             "providers_used": providers_used,
             "providers_not_used": providers_not_used,
         }
 
         # 5. Pure Risk Engine Scoring
         return RiskEngine.calculate_risk(
-            input_type="URL",
-            target=det_result.normalized_url or raw_url,
-            detector_signals=det_result.signals,
-            laya_signals=laya_res.get("signals", {}),
-            qwen_signals=qwen_res.get("signals", {}),
-            external_intel_signals=intel_res.get("signals", {}),
-            all_findings=all_findings,
-            qwen_summary=qwen_res.get("summary", ""),
-            qwen_reasoning=qwen_res.get("reasoning", ""),
-            qwen_verdict=qwen_res.get("verdict", ""),
-            qwen_legitimate_explanations=qwen_res.get("legitimate_explanations", []),
-            qwen_what_would_change_my_mind=qwen_res.get("what_would_change_my_mind", ""),
-            meta=meta,
+            "URL",
+            det_result.normalized_url or raw_url,
+            det_result.signals,
+            decision_res.get("signals", {}),
+            reasoner_res.get("signals", {}),
+            intel_res.get("signals", {}),
+            all_findings,
+            reasoner_res.get("summary", ""),
+            reasoner_res.get("reasoning", ""),
+            reasoner_res.get("verdict", ""),
+            reasoner_res.get("legitimate_explanations", []),
+            reasoner_res.get("what_would_change_my_mind", ""),
+            meta,
         )
 
     async def _analyze_email_pipeline(self, raw_email_input: Any):
-        """Pipeline for email analysis (Heuristics → URLs/Laya → Qwen → Risk Engine)."""
+        """Pipeline for email analysis (Heuristics → URLs/Decision → Reasoner → Risk Engine)."""
         all_findings: List[Finding] = []
 
         # 1. Parse Email
@@ -287,9 +298,10 @@ class ScanOrchestrator:
         all_findings.extend(heuristics["findings"])
         email_detector_signals = dict(heuristics["signals"])
 
-        # 3. URL Extraction & Deterministic URL Analysis & Laya URL Analysis
-        # Deterministic URL analyzer runs BEFORE Laya on any extracted URLs
-        laya_combined_signals: Dict[str, Any] = {}
+        # 3. URL Extraction & Deterministic URL Analysis & System 1 URL Decision Analysis
+        # Deterministic URL analyzer runs BEFORE System 1 on any extracted URLs
+        decision_combined_signals: Dict[str, Any] = {}
+        decision_ran = False
         top_urls = parsed.extracted_urls[:3]  # Resource conscious: inspect top extracted URLs
         for url in top_urls:
             # Deterministic URL analyzer runs first
@@ -306,42 +318,46 @@ class ScanOrchestrator:
                 elif sig_key not in email_detector_signals:
                     email_detector_signals[sig_key] = sig_val
 
-            # Laya URL-only scan (runs after deterministic URL analysis)
-            laya_res = self.laya.analyze_url(url)
-            all_findings.extend(laya_res.get("findings", []))
-            for k, v in laya_res.get("signals", {}).items():
-                laya_combined_signals[k] = max(laya_combined_signals.get(k, 0), v)
+            # System 1 URL-only scan (runs after deterministic URL analysis)
+            decision_res = self.decision_model.analyze_url(url)
+            if decision_res.get("available"):
+                decision_ran = True
+            all_findings.extend(decision_res.get("findings", []))
+            _merge_decision_signals(decision_combined_signals, decision_res.get("signals", {}))
 
-        # 4. Qwen Semantic Analysis
-        # Qwen receives relevant email content and structured URL/Laya indicators
+        # 4. System 2 Semantic Analysis
+        # Receives relevant email content and structured URL/Decision indicators
         context_hints = {
             "sender": parsed.sender,
             "sender_name": parsed.sender_name,
             "subject": parsed.subject,
             "heuristic_signals": email_detector_signals,
-            "url_signals": laya_combined_signals,
+            "url_signals": decision_combined_signals,
         }
-        content_for_qwen = f"From: {parsed.sender}\nSubject: {parsed.subject}\n\n{parsed.plain_body}"
-        qwen_res = await self.qwen.analyze_content(content_for_qwen, context_hints=context_hints)
-        all_findings.extend(qwen_res.get("findings", []))
+        content_for_reasoner = f"From: {parsed.sender}\nSubject: {parsed.subject}\n\n{parsed.plain_body}"
+        reasoner_res = await self.narrative_model.analyze_content(content_for_reasoner, context_hints=context_hints)
+        all_findings.extend(reasoner_res.get("findings", []))
 
         # Providers accounting for honest reporting
         providers_used = ["Email Format & Header Parser", "Deterministic Email Heuristics Engine"]
         providers_not_used = []
         if top_urls:
             providers_used.append("Deterministic URL Heuristics Detector")
-            providers_used.append("Laya Neural URL Engine (CPU ModernBERT)")
-        if qwen_res.get("available"):
-            providers_used.append("Qwen Semantic Content Reasoner (GPU Ollama)")
+            if decision_ran:
+                providers_used.append("Neural URL Decision Engine (CPU System 1)")
+            else:
+                providers_not_used.append("Neural URL Decision Engine (unavailable)")
+        if reasoner_res.get("available"):
+            providers_used.append("Semantic Content Reasoner (GPU System 2)")
         else:
-            providers_not_used.append("Qwen Semantic Content Reasoner (unavailable)")
+            providers_not_used.append("Semantic Content Reasoner (unavailable)")
         providers_not_used.append("External Threat Intel (VirusTotal / URLScan: disabled in local mode)")
         providers_not_used.append("Live DNS MX/SPF/DKIM Records (not configured)")
 
         meta = {
             "detector_signals": email_detector_signals,
-            "laya_signals": laya_combined_signals,
-            "qwen_signals": qwen_res.get("signals", {}),
+            "decision_signals": decision_combined_signals,
+            "reasoner_signals": reasoner_res.get("signals", {}),
             "providers_used": providers_used,
             "providers_not_used": providers_not_used,
         }
@@ -349,19 +365,19 @@ class ScanOrchestrator:
         # 5. Risk Engine
         target_display = f"{parsed.subject or 'Email'} ({parsed.sender or 'Unknown'})"
         return RiskEngine.calculate_risk(
-            input_type="Email",
-            target=target_display,
-            detector_signals=email_detector_signals,
-            laya_signals=laya_combined_signals,
-            qwen_signals=qwen_res.get("signals", {}),
-            external_intel_signals={},
-            all_findings=all_findings,
-            qwen_summary=qwen_res.get("summary", ""),
-            qwen_reasoning=qwen_res.get("reasoning", ""),
-            qwen_verdict=qwen_res.get("verdict", ""),
-            qwen_legitimate_explanations=qwen_res.get("legitimate_explanations", []),
-            qwen_what_would_change_my_mind=qwen_res.get("what_would_change_my_mind", ""),
-            meta=meta,
+            "Email",
+            target_display,
+            email_detector_signals,
+            decision_combined_signals,
+            reasoner_res.get("signals", {}),
+            {},
+            all_findings,
+            reasoner_res.get("summary", ""),
+            reasoner_res.get("reasoning", ""),
+            reasoner_res.get("verdict", ""),
+            reasoner_res.get("legitimate_explanations", []),
+            reasoner_res.get("what_would_change_my_mind", ""),
+            meta,
         )
 
     async def _analyze_content_pipeline(self, raw_text: str):
@@ -375,10 +391,11 @@ class ScanOrchestrator:
             if trimmed and not any(c.isspace() for c in trimmed) and "." in trimmed:
                 extracted_urls = [trimmed if (trimmed.startswith("http://") or trimmed.startswith("https://")) else f"http://{trimmed}"]
 
-        laya_combined_signals: Dict[str, Any] = {}
+        decision_combined_signals: Dict[str, Any] = {}
+        decision_ran = False
         content_url_signals: Dict[str, Any] = {}
         for url in extracted_urls:
-            # Deterministic URL analyzer runs BEFORE Laya
+            # Deterministic URL analyzer runs BEFORE System 1
             url_det = analyze_url(url)
             all_findings.extend(url_det.findings)
             for sig_key, sig_val in url_det.signals.items():
@@ -392,15 +409,16 @@ class ScanOrchestrator:
                 elif sig_key not in content_url_signals:
                     content_url_signals[sig_key] = sig_val
 
-            # Laya URL-only scan (runs after deterministic URL analysis)
-            laya_res = self.laya.analyze_url(url)
-            all_findings.extend(laya_res.get("findings", []))
-            for k, v in laya_res.get("signals", {}).items():
-                laya_combined_signals[k] = max(laya_combined_signals.get(k, 0), v)
+            # System 1 URL-only scan (runs after deterministic URL analysis)
+            decision_res = self.decision_model.analyze_url(url)
+            if decision_res.get("available"):
+                decision_ran = True
+            all_findings.extend(decision_res.get("findings", []))
+            _merge_decision_signals(decision_combined_signals, decision_res.get("signals", {}))
 
-        # 2. Qwen Semantic Analysis
-        qwen_res = await self.qwen.analyze_content(raw_text, context_hints={"urls": extracted_urls})
-        all_findings.extend(qwen_res.get("findings", []))
+        # 2. System 2 Semantic Analysis
+        reasoner_res = await self.narrative_model.analyze_content(raw_text, context_hints={"urls": extracted_urls})
+        all_findings.extend(reasoner_res.get("findings", []))
 
         # 3. Simple text indicators merged with deterministic URL signals
         lower = raw_text.lower()
@@ -439,17 +457,20 @@ class ScanOrchestrator:
         providers_not_used = []
         if extracted_urls:
             providers_used.insert(0, "Deterministic URL Heuristics Detector")
-            providers_used.append("Laya Neural URL Engine (CPU ModernBERT)")
-        if qwen_res.get("available"):
-            providers_used.append("Qwen Semantic Content Reasoner (GPU Ollama)")
+            if decision_ran:
+                providers_used.append("Neural URL Decision Engine (CPU System 1)")
+            else:
+                providers_not_used.append("Neural URL Decision Engine (unavailable)")
+        if reasoner_res.get("available"):
+            providers_used.append("Semantic Content Reasoner (GPU System 2)")
         else:
-            providers_not_used.append("Qwen Semantic Content Reasoner (unavailable)")
+            providers_not_used.append("Semantic Content Reasoner (unavailable)")
         providers_not_used.append("External Threat Intel (not applicable to raw text)")
 
         meta = {
             "detector_signals": signals,
-            "laya_signals": laya_combined_signals,
-            "qwen_signals": qwen_res.get("signals", {}),
+            "decision_signals": decision_combined_signals,
+            "reasoner_signals": reasoner_res.get("signals", {}),
             "providers_used": providers_used,
             "providers_not_used": providers_not_used,
         }
@@ -457,19 +478,19 @@ class ScanOrchestrator:
         # 4. Risk Engine
         target_display = (raw_text.strip()[:60] + "...") if len(raw_text) > 60 else raw_text.strip()
         return RiskEngine.calculate_risk(
-            input_type="Content",
-            target=target_display,
-            detector_signals=signals,
-            laya_signals=laya_combined_signals,
-            qwen_signals=qwen_res.get("signals", {}),
-            external_intel_signals={},
-            all_findings=all_findings,
-            qwen_summary=qwen_res.get("summary", ""),
-            qwen_reasoning=qwen_res.get("reasoning", ""),
-            qwen_verdict=qwen_res.get("verdict", ""),
-            qwen_legitimate_explanations=qwen_res.get("legitimate_explanations", []),
-            qwen_what_would_change_my_mind=qwen_res.get("what_would_change_my_mind", ""),
-            meta=meta,
+            "Content",
+            target_display,
+            signals,
+            decision_combined_signals,
+            reasoner_res.get("signals", {}),
+            {},
+            all_findings,
+            reasoner_res.get("summary", ""),
+            reasoner_res.get("reasoning", ""),
+            reasoner_res.get("verdict", ""),
+            reasoner_res.get("legitimate_explanations", []),
+            reasoner_res.get("what_would_change_my_mind", ""),
+            meta,
         )
 
     async def _analyze_logs_pipeline(self, raw_logs: str):
@@ -481,9 +502,9 @@ class ScanOrchestrator:
 
         providers_used = ["Deterministic Auth & Syslog Analyzer"]
         providers_not_used = [
-            "Laya Neural Decision Engine (URL/Email only)",
+            "Neural Decision Engine (URL/Email only)",
             "External Threat Intel (VirusTotal/URLScan: not applicable to system logs)",
-            "Qwen Deep Semantic Reasoner (GPU Ollama: bypassed for deterministic log stream)"
+            "Semantic Reasoner (GPU: bypassed for deterministic log stream)"
         ]
 
         meta = {
@@ -496,13 +517,13 @@ class ScanOrchestrator:
         target_display = f"Log Stream ({total_lines} lines)"
 
         return RiskEngine.calculate_risk(
-            input_type="Logs",
-            target=target_display,
-            detector_signals=det_result.signals,
-            laya_signals={},
-            qwen_signals={},
-            external_intel_signals={},
-            all_findings=all_findings,
+            "Logs",
+            target_display,
+            det_result.signals,
+            {},
+            {},
+            {},
+            all_findings,
             meta=meta,
         )
 
@@ -515,7 +536,7 @@ class ScanOrchestrator:
 
         providers_used = ["Deterministic Header & Identity Impersonation Analyzer"]
         providers_not_used = [
-            "Laya Neural Decision Engine (URL/Email body only)",
+            "Neural Decision Engine (URL/Email body only)",
             "External Threat Intel (VirusTotal/URLScan: disabled in local mode)",
             "Live WHOIS Server Query (local baseline mode)",
         ]
@@ -531,12 +552,12 @@ class ScanOrchestrator:
         target_display = f"Identity Header ({sender_label})"
 
         return RiskEngine.calculate_risk(
-            input_type="Identity",
-            target=target_display,
-            detector_signals=det_result.signals,
-            laya_signals={},
-            qwen_signals={},
-            external_intel_signals={},
-            all_findings=all_findings,
+            "Identity",
+            target_display,
+            det_result.signals,
+            {},
+            {},
+            {},
+            all_findings,
             meta=meta,
         )

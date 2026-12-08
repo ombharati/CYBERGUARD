@@ -64,4 +64,5 @@ test_out.json
 test_results*.csv
 results*.csv
 docs/*.png
+d3-edge-weights
 

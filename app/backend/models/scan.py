@@ -39,7 +39,7 @@ class Scan(Base):
     explanation = Column(Text, nullable=True)
     signals = Column(JSON, nullable=True, default=list)
     report_text = Column(Text, nullable=True)
-    report_generated_by = Column(String(20), nullable=True)  # "qwen" or "template"
+    report_generated_by = Column(String(20), nullable=True)  # "lfm", "qwen", or "template"
     recommended_actions = Column(JSON, nullable=True, default=list)
     
     # Idempotency key for deduplication

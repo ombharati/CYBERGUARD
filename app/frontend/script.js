@@ -155,6 +155,10 @@ let pollIntervalMs = 2000;
 let consecutivePollFailures = 0;
 let isPollLoopRunning = false;
 
+function isTerminalReportState(generatedBy) {
+  return generatedBy === "lfm" || generatedBy === "qwen";
+}
+
 function scheduleNextPoll(delay = pollIntervalMs) {
   if (pollTimerId) clearTimeout(pollTimerId);
   pollTimerId = setTimeout(runPollIteration, delay);
@@ -174,6 +178,7 @@ async function runPollIteration() {
     const needNarrative =
       activeScan &&
       activeScan.status === "completed" &&
+      !isTerminalReportState(activeScan.report_generated_by) &&
       activeScan.report_generated_by === "template" &&
       (activeScan._narrativePollAttempts || 0) < 10;
 
@@ -233,6 +238,7 @@ async function runPollIteration() {
     const needNarrative =
       activeScan &&
       activeScan.status === "completed" &&
+      !isTerminalReportState(activeScan.report_generated_by) &&
       activeScan.report_generated_by === "template" &&
       (activeScan._narrativePollAttempts || 0) < 10;
 

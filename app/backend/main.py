@@ -10,8 +10,7 @@ from app.backend.core.config import settings
 from app.backend.core.database import Base, engine, check_db_connection
 from app.backend.schemas.scan import HealthResponse
 from app.backend.services.queue import is_redis_available
-from app.backend.services.ai.laya_adapter import LayaAdapter
-from app.backend.services.ai.qwen_adapter import QwenAdapter
+from app.backend.services.ai.factory import get_decision_model, get_narrative_model
 from app.backend.api.v1.scans import router as v1_scans_router
 from app.backend.api.frontend_compat import router as compat_scans_router
 from app.backend.middleware.api_key import APIKeyMiddleware
@@ -34,19 +33,21 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         logger.warning("Database initialization check skipped/failed: %s", exc)
 
-    # Initialize Laya in background to warm up on CPU
+    # Initialize System 1 Decision Model in background to warm up on CPU
     try:
-        laya = LayaAdapter()
-        laya.initialize()
+        decision_model = get_decision_model()
+        if hasattr(decision_model, "initialize"):
+            decision_model.initialize()
     except Exception as exc:
-        logger.warning("Laya warmup failed: %s", exc)
+        logger.warning("Decision model warmup failed: %s", exc)
 
-    # Pre-warm Qwen in GPU VRAM (keep_alive: 24h) to avoid first-scan latency
+    # Pre-warm System 2 Narrative Model in GPU VRAM to avoid first-scan latency
     try:
-        qwen = QwenAdapter()
-        asyncio.create_task(qwen.warmup())
+        narrative_model = get_narrative_model()
+        if hasattr(narrative_model, "warmup"):
+            asyncio.create_task(narrative_model.warmup())
     except Exception as exc:
-        logger.warning("Qwen warmup schedule failed: %s", exc)
+        logger.warning("Narrative model warmup schedule failed: %s", exc)
 
     yield
     logger.info("Shutting down CYBERGUARD backend...")
@@ -54,7 +55,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="CYBERGUARD API",
-    description="Local-first cybersecurity analysis platform powered by Laya, Qwen, and deterministic heuristics.",
+    description="Local-first cybersecurity analysis platform powered by d3-edge, LFM2.5, and deterministic heuristics.",
     version="0.1.0",
     lifespan=lifespan,
 )
@@ -94,17 +95,17 @@ async def health_check():
     """System health check endpoint for frontend and container monitors."""
     db_ok = check_db_connection()
     redis_ok = is_redis_available()
-    qwen = QwenAdapter()
-    ollama_ok = await qwen.is_available()
-    laya = LayaAdapter()
-    laya_ok = laya.is_available()
+    narrative_model = get_narrative_model()
+    ollama_ok = await narrative_model.is_available()
+    decision_model = get_decision_model()
+    decision_ok = decision_model.is_available()
 
     return HealthResponse(
         status="ok" if db_ok or True else "degraded",  # App remains operational
         database=db_ok,
         redis=redis_ok,
         ollama=ollama_ok,
-        laya_available=laya_ok,
+        laya_available=decision_ok,
     )
 
 

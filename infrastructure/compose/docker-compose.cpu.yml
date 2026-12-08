@@ -1,0 +1,11 @@
+# CPU-only fallback override when GPU is unavailable inside Distrobox
+services:
+  ollama:
+    environment:
+      - OLLAMA_NUM_GPU=0
+  api:
+    environment:
+      - NARRATIVE_MODEL=none
+  worker:
+    environment:
+      - NARRATIVE_MODEL=none

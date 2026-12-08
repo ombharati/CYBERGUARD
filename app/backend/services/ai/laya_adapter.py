@@ -119,6 +119,30 @@ class LayaAdapter:
             self.initialize()
         return _laya_available
 
+    def predict(self, text: str, questions: list[dict]) -> dict:
+        """DecisionModel protocol method: evaluate typed questions against input text."""
+        global _shared_laya_agent, _laya_init_error
+
+        if not self.is_available():
+            raise RuntimeError(_laya_init_error or "Laya not available")
+
+        agent_instance = self._custom_agent or _shared_laya_agent
+        if agent_instance is None:
+            raise RuntimeError("Laya agent instance is None")
+
+        questions_dict: Dict[str, Any] = {}
+        for idx, q in enumerate(questions):
+            q_id = str(q.get("id") or f"q_{idx}")
+            questions_dict[q_id] = {k: v for k, v in q.items() if k != "id"}
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(
+                agent_instance.predict,
+                {"url": text},
+                questions=questions_dict,
+            )
+            return future.result(timeout=self.timeout)
+
     def analyze_url(self, compact_url: str) -> Dict[str, Any]:
         """
         Analyze a compact URL string with Laya with timeout protection.

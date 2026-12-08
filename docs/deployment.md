@@ -1,9 +1,55 @@
 # Deployment & Operations Guide
 
-CYBERGUARD is designed as a **local-first cybersecurity platform**. It can be deployed in three flexible configurations depending on the environment:
-1. **Native Host Server + Public Tunnel (Recommended for Hackathons & Demos)**
-2. **Containerized Stack via Docker Compose**
-3. **Decoupled Frontend on GitHub Pages with Laptop AI Backend**
+CYBERGUARD is designed as a **local-first cybersecurity platform**. On immutable Fedora atomic hosts such as **Bluefin**, the entire development and runtime stack runs inside a dedicated **Distrobox** container (`cyberguard-dev`) using **Podman** and **podman-compose**.
+
+---
+
+## Bluefin / Immutable Hosts — Distrobox Workflow
+
+> [!IMPORTANT]
+> **The immutable host is never modified.** Never run `rpm-ostree install`, `dnf install`, or write dependencies into `/usr/local` on the Bluefin host. All packages, pinned Python 3.11 (`uv`), and the Podman compose stack live strictly inside the `cyberguard-dev` Distrobox container.
+
+### 1. Create the Container (One Command)
+Create the reproducible `cyberguard-dev` Fedora container (with `--init` for systemd, `--nvidia` for GPU passthrough, Podman, `podman-compose`, and `uv` + Python 3.11) from [distrobox.ini](../infrastructure/distrobox/distrobox.ini):
+
+```bash
+distrobox-assemble create --file infrastructure/distrobox/distrobox.ini
+```
+
+### 2. Enter the Container (One Command)
+```bash
+distrobox enter cyberguard-dev
+```
+Because Distrobox shares `$HOME` with the host, local Hugging Face weights under `~/.cache/huggingface/hub/` are visible inside the box with no extra volume mounts.
+
+### 3. Start CYBERGUARD (One Command)
+Run from either the Bluefin host or inside `cyberguard-dev`:
+```bash
+./scripts/start_server.sh
+```
+- If run on the host, `start_server.sh` detects it is outside `cyberguard-dev`, checks `distrobox list`, and automatically re-execs inside `cyberguard-dev` (or exits non-zero with the `distrobox-assemble create` / `distrobox create` command if the box is missing).
+- Inside the box, `start_server.sh` checks `nvidia-smi`:
+  - **GPU visible**: starts the Podman stack with `infrastructure/compose/docker-compose.gpu-podman.yml`.
+  - **GPU not visible**: falls back to `infrastructure/compose/docker-compose.cpu.yml` and logs `"GPU not visible inside Distrobox; narrative reports will remain on template."`
+
+### 4. Stop CYBERGUARD
+```bash
+./scripts/stop_server.sh        # Auto-enters cyberguard-dev and stops API, worker, and tunnel
+./scripts/stop_server.sh --all  # Also stops Postgres, Redis, and Ollama containers
+```
+
+### 5. Troubleshooting & Resetting the Box
+```bash
+# Inspect existing Distrobox containers
+distrobox list
+
+# Verify host GPU passthrough inside the container
+distrobox enter cyberguard-dev -- nvidia-smi
+
+# Remove and recreate the environment from scratch
+distrobox rm cyberguard-dev
+distrobox-assemble create --file infrastructure/distrobox/distrobox.ini
+```
 
 ---
 

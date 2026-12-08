@@ -1,0 +1,6 @@
+# Resolved at runtime via HF_HOME / HF_HUB_CACHE / ~/.cache/huggingface/hub by scripts/start_server.sh
+FROM ${LFM_GGUF_PATH}
+
+PARAMETER temperature 0.2
+PARAMETER num_ctx 4096
+PARAMETER num_predict 200
